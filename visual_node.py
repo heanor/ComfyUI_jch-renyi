@@ -1,4 +1,5 @@
 import torch
+import contextlib
 
 class SmartVisualizer:
 	@classmethod
@@ -9,22 +10,45 @@ class SmartVisualizer:
 	FUNCTION = "process_data"
 	CATEGORY = "VisualHelper"
 	OUTPUT_NODE = True 
+	DESCRIPTION = "通用数据探针：可视化任意类型数据的结构、Shape 和数值内容"
+
+	@staticmethod
+	def _get_icon(key):
+		k = str(key).lower()
+		# 保持 V9 确定的优先级：reference 优先
+		if 'reference' in k: return "🖼️"
+		if 'mask' in k: return "🎭"
+		if 'latent' in k: return "💠"
+		if 'pooled' in k: return "⚙️"
+		return "🔹"
+
+	@staticmethod
+	@contextlib.contextmanager
+	def _temporary_printoptions(**kwargs):
+		"""临时修改 torch 打印选项，退出时自动恢复，避免全局污染"""
+		old_threshold = torch._tensor_str.PRINT_OPTS.threshold
+		old_edgeitems = torch._tensor_str.PRINT_OPTS.edgeitems
+		old_precision = torch._tensor_str.PRINT_OPTS.precision
+		old_linewidth = torch._tensor_str.PRINT_OPTS.linewidth
+		torch.set_printoptions(**kwargs)
+		try:
+			yield
+		finally:
+			torch.set_printoptions(
+				threshold=old_threshold,
+				edgeitems=old_edgeitems,
+				precision=old_precision,
+				linewidth=old_linewidth,
+			)
 
 	def process_data(self, data):
-		# 【关键】设置 torch 的打印选项，控制折叠显示的范围
-		torch.set_printoptions(threshold=100, edgeitems=3, precision=4, linewidth=80)
-		
-		def format_recursive(item, depth=0):
+
+		def format_recursive(item, depth=0, max_depth=20):
+			"""递归格式化任意数据结构，带深度保护"""
+			if depth > max_depth:
+				return f"⚠️ [数据嵌套超过 {max_depth} 层，已截断]"
+
 			indent = "  " * depth
-			
-			def get_icon(key):
-				k = str(key).lower()
-				# 保持 V9 确定的优先级：reference 优先
-				if 'reference' in k: return "🖼️"
-				if 'mask' in k: return "🎭"
-				if 'latent' in k: return "💠"
-				if 'pooled' in k: return "⚙️"
-				return "🔹"
 
 			if isinstance(item, torch.Tensor):
 				# 获取张量的物理属性
@@ -41,9 +65,9 @@ class SmartVisualizer:
 			elif isinstance(item, dict):
 				lines = ["{"]
 				for i, (k, v) in enumerate(item.items()):
-					icon = get_icon(k)
+					icon = self._get_icon(k)
 					comma = "," if i < len(item) - 1 else ""
-					lines.append(f"{indent}  {icon} '{k}': {format_recursive(v, depth + 1)}{comma}")
+					lines.append(f"{indent}  {icon} '{k}': {format_recursive(v, depth + 1, max_depth)}{comma}")
 				lines.append(indent + "}")
 				return "\n".join(lines)
 			
@@ -53,7 +77,7 @@ class SmartVisualizer:
 				lines = [bracket[0]]
 				for i, v in enumerate(item):
 					comma = "," if i < len(item) - 1 else ""
-					lines.append(f"{indent}  📜 {format_recursive(v, depth + 1)}{comma}")
+					lines.append(f"{indent}  📜 {format_recursive(v, depth + 1, max_depth)}{comma}")
 				lines.append(indent + bracket[1])
 				return "\n".join(lines)
 			
@@ -62,29 +86,40 @@ class SmartVisualizer:
 			
 			return str(item)
 
-		# V8-V10 核心：全频段递归猎犬逻辑（保持不变）
-		def recursive_shape_hunter(item, current_key=""):
+		# V8-V10 核心：全频段递归猎犬逻辑（修复版）
+		def recursive_shape_hunter(item, current_key="", depth=0, max_depth=20):
+			"""递归搜索关键 tensor 的 shape，带深度保护"""
+			if depth > max_depth:
+				return []
+
 			found = []
 			k_lower = str(current_key).lower()
 			is_target = any(term in k_lower for term in ['reference', 'mask', 'concat', 'latent'])
 
+			# 修复：根层级（current_key 为空）传入的 tensor 也应记录
+			is_root = (current_key == "" and depth == 0)
+
 			if isinstance(item, torch.Tensor):
-				if is_target:
-					found.append((current_key, list(item.shape)))
+				if is_target or is_root:
+					label = current_key if current_key else "input_tensor"
+					found.append((label, list(item.shape)))
 				return found
 			
-			if isinstance(item, dict) and "samples" in item and isinstance(item["samples"], torch.Tensor):
-				if is_target:
-					found.append((current_key, list(item["samples"].shape)))
-				return found
-
+			# 修复：处理含 samples 的 dict 后不再提前 return，继续遍历其他 key
 			if isinstance(item, dict):
+				if "samples" in item and isinstance(item.get("samples"), torch.Tensor):
+					if is_target or is_root:
+						label = current_key if current_key else "input_latent"
+						found.append((label, list(item["samples"].shape)))
 				for k, v in item.items():
-					found.extend(recursive_shape_hunter(v, k))
+					# 已经处理过 samples 的情况下跳过它，避免重复
+					if k == "samples" and isinstance(v, torch.Tensor) and (is_target or is_root):
+						continue
+					found.extend(recursive_shape_hunter(v, k, depth + 1, max_depth))
 			elif isinstance(item, (list, tuple)):
 				for i, v in enumerate(item):
 					new_key = f"{current_key}[{i}]" if current_key else f"[{i}]"
-					found.extend(recursive_shape_hunter(v, new_key))
+					found.extend(recursive_shape_hunter(v, new_key, depth + 1, max_depth))
 			return found
 
 		def extract_sequence_info(any_data):
@@ -102,27 +137,28 @@ class SmartVisualizer:
 			if hunted_shapes:
 				info_str += "\n🔍 [全频段附加矩阵扫描]\n"
 				seen = set() 
+				scan_lines = []
 				for k, shape in hunted_shapes:
 					if (k, str(shape)) in seen: continue
 					seen.add((k, str(shape)))
 					k_lower = str(k).lower()
-					icon = "🔹"
-					if 'reference' in k_lower: icon = "🖼️"
-					elif 'mask' in k_lower: icon = "🎭"
-					elif 'latent' in k_lower or 'concat' in k_lower: icon = "💠"
-					info_str += f"├─ {icon} {k}: {shape}\n"
+					icon = self._get_icon(k)
+					scan_lines.append(f"├─ {icon} {k}: {shape}\n")
 				
-				last_idx = info_str.rfind("├─")
-				if last_idx != -1:
-					info_str = info_str[:last_idx] + "└─" + info_str[last_idx+2:]
+				# 修复：将最后一个 ├─ 替换为 └─，仅在 scan_lines 范围内操作
+				if scan_lines:
+					scan_lines[-1] = scan_lines[-1].replace("├─", "└─", 1)
+				info_str += "".join(scan_lines)
 			else:
 				info_str += "\n🔍 [全频段附加矩阵扫描]\n└─ ⚠️ 未探测到特征矩阵。\n"
 
 			return info_str
 
-		# 执行探测
-		seq_info = extract_sequence_info(data)
-		raw_data_text = format_recursive(data)
+		# 【关键修复】使用上下文管理器，执行完后自动恢复全局打印选项
+		with self._temporary_printoptions(threshold=100, edgeitems=3, precision=4, linewidth=80):
+			# 执行探测
+			seq_info = extract_sequence_info(data)
+			raw_data_text = format_recursive(data)
 
 		# 组装 UI 界面
 		final_text = "====================================\n"
